@@ -87,6 +87,7 @@ def normalize_stock(raw_df: pd.DataFrame, symbol: str) -> pd.DataFrame:
 # 可能出現的 TAIFEX 欄位名稱（因版本或商品略有不同）
 _TAIFEX_COL_ALIASES: dict[str, list[str]] = {
     "trade_date_raw": ["交易日期"],
+    "month_raw":      ["到期月份(週別)", "到期月份"],
     "high_raw":       ["最高價"],
     "low_raw":        ["最低價"],
     "close_raw":      ["收盤價"],
@@ -145,11 +146,21 @@ def normalize_futures(raw_df: pd.DataFrame, product: str) -> pd.DataFrame:
     df["close"] = df["close_raw"].apply(_to_float)
     df = df.dropna(subset=["high", "low", "close"])
 
+    # —— 排除價差/組合契約 ——
+    # TAIFEX 下載含「跨月價差」契約（到期月份如 '202506/202509'），其高低價為
+    # 價差而非真實點位，若被選為近月會造成振幅嚴重失真，須先剔除。
+    if "month_raw" in df.columns:
+        is_spread = df["month_raw"].astype(str).str.contains("/", na=False)
+        df = df[~is_spread]
+
     # —— 成交量（近月選取用）——
-    if "volume_raw" in df.columns:
-        df["volume"] = df["volume_raw"].apply(_to_float).fillna(0)
-    else:
-        df["volume"] = 0.0
+    # 近月合約以「同日同時段成交量最大者」判定；缺成交量欄位時無法可靠判斷，
+    # 寧可明確報錯也不要靜默任取某月合約（可能取到遠月，振幅失真）。
+    if "volume_raw" not in df.columns:
+        raise ValueError(
+            "TAIFEX 資料缺少成交量欄位，無法判定近月合約，請確認下載格式是否正確"
+        )
+    df["volume"] = df["volume_raw"].apply(_to_float).fillna(0)
 
     # —— 交易時段 ——
     if "session_raw" in df.columns:

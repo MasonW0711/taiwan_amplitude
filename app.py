@@ -8,6 +8,7 @@ app.py — Streamlit 主程式（介面顯示模組）
 
 from __future__ import annotations
 
+import logging
 from datetime import date, timedelta
 
 import pandas as pd
@@ -17,15 +18,19 @@ import streamlit as st
 from calculator import compute_amplitude, get_session_data, summarize
 from cleaner import filter_date_range, normalize_futures, normalize_stock
 from config import (
+    CACHE_TTL_SECONDS,
     DATA_TYPES,
     DEFAULT_FUTURES_PRODUCT,
     DEFAULT_PERIOD_DAYS,
     DEFAULT_SESSION,
     DEFAULT_STOCK,
+    FUTURES_CONTINUOUS_LOOKBACK_DAYS,
     FUTURES_PRODUCTS,
     FUTURES_SESSIONS,
 )
 from fetcher import DataFetchError, fetch_futures_ohlc, fetch_stock_ohlc
+
+logger = logging.getLogger(__name__)
 
 # ─── 頁面設定 ─────────────────────────────────────────────────────────────────
 
@@ -120,6 +125,18 @@ div[data-testid="stDownloadButton"] > button:hover {
 
 # ─── 工具函式 ─────────────────────────────────────────────────────────────────
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def _cached_fetch_stock(symbol: str, start_date: date, end_date: date) -> pd.DataFrame:
+    """fetch_stock_ohlc 的快取包裝（純抓取層與 Streamlit 解耦，故快取置於此層）。"""
+    return fetch_stock_ohlc(symbol, start_date, end_date)
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def _cached_fetch_futures(product: str, start_date: date, end_date: date) -> pd.DataFrame:
+    """fetch_futures_ohlc 的快取包裝。"""
+    return fetch_futures_ohlc(product, start_date, end_date)
+
+
 def run_query(
     data_type: str,
     symbol: str,
@@ -137,7 +154,7 @@ def run_query(
     """
     try:
         if data_type == "股票":
-            raw = fetch_stock_ohlc(symbol.strip(), start_date, end_date)
+            raw = _cached_fetch_stock(symbol.strip(), start_date, end_date)
             if raw.empty:
                 return (
                     None,
@@ -151,7 +168,14 @@ def run_query(
             df = compute_amplitude(df)
 
         else:  # 期貨
-            raw = fetch_futures_ohlc(product, start_date, end_date)
+            # 連續盤需「前一交易日夜盤」；多抓一段前置資料，待夜盤推移合併後再裁回
+            # 查詢區間，避免查詢首日缺前夜盤而振幅低估。日盤不需前置資料。
+            lookback = (
+                timedelta(days=FUTURES_CONTINUOUS_LOOKBACK_DAYS)
+                if session_type == "連續盤"
+                else timedelta(0)
+            )
+            raw = _cached_fetch_futures(product, start_date - lookback, end_date)
             if raw.empty:
                 return (
                     None,
@@ -160,8 +184,9 @@ def run_query(
                     " 在所選期間無資料，請確認商品代號或調整日期區間",
                 )
             df_all = normalize_futures(raw, product)
-            df_all = filter_date_range(df_all, start_date, end_date)
+            # 先做時段處理（連續盤夜盤推移可用到前置日），再裁切回查詢區間
             df     = get_session_data(df_all, session_type)
+            df     = filter_date_range(df, start_date, end_date)
             df     = compute_amplitude(df)
 
         if df.empty:
@@ -174,8 +199,12 @@ def run_query(
         return None, None, str(exc)
     except ValueError as exc:
         return None, None, f"資料格式異常：{exc}"
-    except Exception as exc:  # 捕捉非預期錯誤
-        return None, None, f"發生未預期錯誤：{exc}"
+    except Exception:  # 捕捉非預期錯誤：記錄完整堆疊，對使用者僅顯示通用訊息
+        logger.exception(
+            "run_query 發生未預期錯誤 (data_type=%s, symbol=%s, product=%s)",
+            data_type, symbol, product,
+        )
+        return None, None, "系統發生未預期錯誤，請稍後再試或調整查詢條件"
 
 
 def build_chart(df: pd.DataFrame, chart_type: str) -> go.Figure:
@@ -397,6 +426,10 @@ if not st.session_state["auto_loaded"]:
 # ─── 查詢按鈕觸發 ────────────────────────────────────────────────────────────
 
 if query_btn or refresh_btn:
+    # 「重整」清掉抓取快取，強制重新向來源抓取最新資料（與「查詢」的差異）
+    if refresh_btn:
+        _cached_fetch_stock.clear()
+        _cached_fetch_futures.clear()
     # 驗證日期
     if start_date > end_date:
         st.session_state["error_msg"] = "開始日期不可晚於結束日期"
