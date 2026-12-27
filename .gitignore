@@ -19,3 +19,6 @@ htmlcov/
 .DS_Store
 .idea/
 .vscode/
+
+# 本機台指期行情
+/data/tx.sqlite3*

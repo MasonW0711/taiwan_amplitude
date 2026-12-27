@@ -9,7 +9,8 @@ app.py — Streamlit 主程式（介面顯示模組）
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+import sqlite3
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -28,6 +29,7 @@ from config import (
     FUTURES_PRODUCTS,
     FUTURES_SESSIONS,
 )
+from tx_store import TAIPEI, read_tx, sync_tx
 from fetcher import DataFetchError, fetch_futures_ohlc, fetch_stock_ohlc
 
 logger = logging.getLogger(__name__)
@@ -137,6 +139,15 @@ def _cached_fetch_futures(product: str, start_date: date, end_date: date) -> pd.
     return fetch_futures_ohlc(product, start_date, end_date)
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def _sync_tx():
+    try:
+        return sync_tx()
+    except (OSError, sqlite3.Error) as exc:
+        logger.exception("台指期資料庫同步失敗")
+        raise DataFetchError("無法寫入台指期 SQLite，請檢查 TAIWAN_TX_DB 路徑與權限。") from exc
+
+
 def run_query(
     data_type: str,
     symbol: str,
@@ -152,6 +163,7 @@ def run_query(
         (result_df, summary_dict, error_message)
         error_message 為 None 代表成功
     """
+    warnings = []
     try:
         if data_type == "股票":
             raw = _cached_fetch_stock(symbol.strip(), start_date, end_date)
@@ -167,7 +179,15 @@ def run_query(
             # 股票無時段概念，直接計算
             df = compute_amplitude(df)
 
-        else:  # 期貨
+        elif product == "TX":
+            warnings = _sync_tx()
+            try:
+                df, gaps = read_tx(start_date, end_date, session_type)
+            except DataFetchError as exc:
+                raise DataFetchError(" ".join([str(exc), *warnings])) from exc
+            warnings.extend(gaps)
+            df = compute_amplitude(df)
+        else:  # 其他期貨
             # 連續盤需「前一交易日夜盤」；多抓一段前置資料，待夜盤推移合併後再裁回
             # 查詢區間，避免查詢首日缺前夜盤而振幅低估。日盤不需前置資料。
             lookback = (
@@ -193,6 +213,7 @@ def run_query(
             return None, None, "查無符合條件之資料，請嘗試調整日期區間或商品設定"
 
         stats = summarize(df)
+        stats["warnings"] = warnings
         return df, stats, None
 
     except DataFetchError as exc:
@@ -321,6 +342,7 @@ with st.sidebar:
     data_type = st.radio(
         "資料類型",
         DATA_TYPES,
+        index=DATA_TYPES.index("期貨"),
         horizontal=True,
         label_visibility="collapsed",
     )
@@ -355,9 +377,10 @@ with st.sidebar:
 
         session_type = st.radio(
             "交易時段",
-            FUTURES_SESSIONS,
+            ["日盤", "夜盤", "連續盤"] if product == "TX" else FUTURES_SESSIONS,
             help=(
                 "**日盤**：08:45～13:45\n\n"
+                "**夜盤（台指期）**：依期交所所屬交易日顯示\n\n"
                 "**連續盤**：前一交易日夜盤 + 當日日盤合併計算"
             ),
         )
@@ -365,8 +388,8 @@ with st.sidebar:
     st.markdown('<hr class="sidebar-divider">', unsafe_allow_html=True)
     st.markdown('<p class="sidebar-section-title">日期區間</p>', unsafe_allow_html=True)
 
-    today         = date.today()
-    default_start = today - timedelta(days=DEFAULT_PERIOD_DAYS)
+    today         = datetime.now(TAIPEI).date()
+    default_start = today - timedelta(days=DEFAULT_PERIOD_DAYS - 1)
 
     start_date = st.date_input(
         "開始日期",
@@ -393,7 +416,8 @@ with st.sidebar:
         '<hr class="sidebar-divider">'
         '<p style="font-size:0.72rem;color:#5a6a8a;line-height:1.6;">'
         "股票資料來源：TWSE OpenAPI<br>"
-        "期貨資料來源：TAIFEX 公開資料<br>"
+        "台指期：TAIFEX OpenAPI、FinMind 歷史鏡像<br>"
+        "其他期貨：TAIFEX 公開資料<br>"
         "振幅 = 當日最高價 − 最低價"
         "</p>",
         unsafe_allow_html=True,
@@ -408,7 +432,7 @@ if not st.session_state["auto_loaded"]:
             symbol       = DEFAULT_FUTURES_PRODUCT,
             product      = DEFAULT_FUTURES_PRODUCT,
             session_type = DEFAULT_SESSION,
-            start_date   = today - timedelta(days=DEFAULT_PERIOD_DAYS),
+            start_date   = today - timedelta(days=DEFAULT_PERIOD_DAYS - 1),
             end_date     = today,
         )
     st.session_state["result_df"]   = _df
@@ -419,7 +443,7 @@ if not st.session_state["auto_loaded"]:
         "data_type":    "期貨",
         "symbol":       DEFAULT_FUTURES_PRODUCT,
         "session_type": DEFAULT_SESSION,
-        "start_date":   today - timedelta(days=DEFAULT_PERIOD_DAYS),
+        "start_date":   today - timedelta(days=DEFAULT_PERIOD_DAYS - 1),
         "end_date":     today,
     }
 
@@ -430,6 +454,7 @@ if query_btn or refresh_btn:
     if refresh_btn:
         _cached_fetch_stock.clear()
         _cached_fetch_futures.clear()
+        _sync_tx.clear()
     # 驗證日期
     if start_date > end_date:
         st.session_state["error_msg"] = "開始日期不可晚於結束日期"
@@ -486,6 +511,12 @@ result_df: pd.DataFrame | None = st.session_state["result_df"]
 summary:   dict | None         = st.session_state["summary"]
 
 if result_df is not None and not result_df.empty and summary is not None:
+
+    for warning in summary.get("warnings", []):
+        st.warning(warning)
+    if meta.get("symbol") == "TX" and meta.get("data_type") == "期貨":
+        st.caption(f"台指期資料截至 {result_df['trade_date'].max():%Y/%m/%d}，"
+                   "夜盤依所屬交易日列示。連續盤使用同一交易日的日夜盤，換月時兩盤合約可能不同。")
 
     # ── 統計卡片（4 欄）──────────────────────────────────────────────────────
     c1, c2, c3, c4 = st.columns(4)
@@ -551,7 +582,7 @@ if result_df is not None and not result_df.empty and summary is not None:
     # ── 下載 CSV ─────────────────────────────────────────────────────────────
     sym_label  = result_df["symbol"].iloc[0]
     ses_label  = result_df["session"].iloc[0]
-    sd_label   = meta.get("start_date", today - timedelta(days=DEFAULT_PERIOD_DAYS))
+    sd_label   = meta.get("start_date", today - timedelta(days=DEFAULT_PERIOD_DAYS - 1))
     ed_label   = meta.get("end_date", today)
     filename   = f"{sym_label}_{ses_label}_{sd_label}_{ed_label}.csv"
 
@@ -569,3 +600,19 @@ elif result_df is not None and result_df.empty and not st.session_state["error_m
 
 elif result_df is None and not st.session_state["error_msg"]:
     st.info("請在左側設定查詢條件後，按下「查詢」按鈕")
+
+
+@st.fragment(run_every=3600)
+def _refresh_tx_store():
+    # 有連線的頁面每小時更新資料庫，不改動使用者正在看的查詢區間。
+    if meta.get("data_type") == "期貨" and meta.get("symbol") == "TX":
+        try:
+            messages = _sync_tx()
+        except DataFetchError as exc:
+            messages = [str(exc)]
+        for message in messages:
+            if summary and message not in summary.get("warnings", []):
+                st.warning(message)
+
+
+_refresh_tx_store()
